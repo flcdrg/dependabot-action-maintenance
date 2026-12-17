@@ -53,7 +53,7 @@ jobs:
           path: maintenance
           persist-credentials: false
           sparse-checkout: .github/dependabot-maintenance
-      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         id: discover
         env:
           PREPARATION_WORKFLOW: ${{ inputs.preparation-workflow }}
@@ -96,7 +96,7 @@ jobs:
           permission-actions: read
       - name: Verify PR and prepare metadata context
         id: verify
-        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           PR_NUMBER: ${{ matrix.pr }}
           APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
@@ -137,7 +137,7 @@ jobs:
             node metadata-action/dist/index.js
       - name: Publish bundle, reconcile branch, and enable eligible auto-merge
         if: steps.verify.outputs.ready == 'true'
-        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
