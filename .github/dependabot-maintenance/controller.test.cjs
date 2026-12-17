@@ -679,7 +679,10 @@ test('commit provenance rejects unsigned, non-GitHub-signed, and mismatched iden
     ['wrong commit', generated.sha, { oid: 'other-sha' }]
   ]) {
     await t.test(label, async () => {
-      const { github } = makeGitHub({ commits: [bot, generated], files: [{ filename: 'dist/index.js' }] });
+      const { github, calls } = makeGitHub({
+        commits: [bot, generated],
+        files: [{ filename: 'dist/index.js' }]
+      });
       const original = github.graphql;
       github.graphql = async (query, params) => {
         const result = await original(query, params);
@@ -687,11 +690,78 @@ test('commit provenance rejects unsigned, non-GitHub-signed, and mismatched iden
         return result;
       };
       await assert.rejects(
-        controller.verifyCommits(github, repository, makePr(), appSlug, 'dist'),
+        controller.verifyCommits(
+          github,
+          repository,
+          makePr(),
+          appSlug,
+          'dist',
+          async () => {}
+        ),
         /does not have trusted/
+      );
+      assert.equal(
+        calls.filter(([name]) => name === 'graphql').length,
+        sha === bot.sha ? 3 : 4
       );
     });
   }
+});
+
+test('commit provenance retries a transient untrusted response', async () => {
+  const bot = {
+    sha: 'verified-sha',
+    author: { login: 'dependabot[bot]' },
+    commit: { verification: { verified: true }, message: 'Bump dependency' },
+    parents: ['parent']
+  };
+  const { github, calls } = makeGitHub({ commits: [bot] });
+  const original = github.graphql;
+  let attempts = 0;
+  github.graphql = async (...args) => {
+    const result = await original(...args);
+    attempts++;
+    if (attempts === 1) result.repository.object.signature.isValid = false;
+    return result;
+  };
+
+  await controller.verifyCommits(
+    github,
+    repository,
+    makePr(),
+    appSlug,
+    'dist',
+    async () => {}
+  );
+  assert.equal(attempts, 2);
+  assert.equal(calls.filter(([name]) => name === 'graphql').length, 2);
+});
+
+test('commit provenance does not retry GraphQL request errors', async () => {
+  const bot = {
+    sha: 'verified-sha',
+    author: { login: 'dependabot[bot]' },
+    commit: { verification: { verified: true }, message: 'Bump dependency' },
+    parents: ['parent']
+  };
+  const { github, calls } = makeGitHub({ commits: [bot] });
+  github.graphql = async () => {
+    calls.push(['graphql']);
+    throw new Error('GitHub API unavailable');
+  };
+
+  await assert.rejects(
+    controller.verifyCommits(
+      github,
+      repository,
+      makePr(),
+      appSlug,
+      'dist',
+      async () => {}
+    ),
+    /GitHub API unavailable/
+  );
+  assert.equal(calls.filter(([name]) => name === 'graphql').length, 1);
 });
 
 test('unknown mergeability defers reconciliation without writing a comment', async () => {
@@ -992,7 +1062,12 @@ test('publication uses one exact-head GitHub mutation and verifies its commit', 
           deletions: [{ path: 'dist/old.js' }]
         }
       });
-      assert.equal(requests.length, scenario === 'stale head' ? 1 : 2);
+      const expectedRequests = {
+        success: 2,
+        'stale head': 1,
+        'untrusted signature': 4
+      }[scenario];
+      assert.equal(requests.length, expectedRequests);
     });
   }
 });

@@ -7,6 +7,11 @@ const BOT = 'dependabot[bot]';
 const MESSAGE = 'chore: rebuild dist [dependabot skip]';
 const COOLDOWN = 15 * 60 * 1000;
 const MAX_ARCHIVE = 50 * 1024 * 1024;
+const PROVENANCE_ATTEMPTS = 3;
+const PROVENANCE_RETRY_DELAY = 1000;
+
+const sleep = milliseconds =>
+  new Promise(resolve => setTimeout(resolve, milliseconds));
 
 function distPath(value) {
   if (
@@ -103,7 +108,7 @@ async function discover({ github, context }) {
   return selected.map(pr => pr.number);
 }
 
-async function verifyCommits(github, repo, pr, appSlug, dist) {
+async function verifyCommits(github, repo, pr, appSlug, dist, wait = sleep) {
   if (pr.commits > 250)
     throw new Error('PR exceeds the supported 250-commit limit');
   const commits = await github.paginate(github.rest.pulls.listCommits, {
@@ -116,7 +121,7 @@ async function verifyCommits(github, repo, pr, appSlug, dist) {
   }
   for (const commit of commits) {
     if (commit.author?.login === BOT) {
-      await verifyBotSignature(github, repo, commit.sha, BOT);
+      await verifyBotSignature(github, repo, commit.sha, BOT, wait);
       continue;
     }
     const generated =
@@ -129,7 +134,13 @@ async function verifyCommits(github, repo, pr, appSlug, dist) {
         'Human or unrecognized commits present; refusing automated overwrite or merge'
       );
     }
-    await verifyBotSignature(github, repo, commit.sha, `${appSlug}[bot]`);
+    await verifyBotSignature(
+      github,
+      repo,
+      commit.sha,
+      `${appSlug}[bot]`,
+      wait
+    );
     const files = await github.paginate(
       'GET /repos/{owner}/{repo}/commits/{ref}',
       {
@@ -155,31 +166,37 @@ async function verifyCommits(github, repo, pr, appSlug, dist) {
   }
 }
 
-async function verifyBotSignature(github, repo, sha, login) {
-  const { repository } = await github.graphql(
-    `query($owner: String!, $name: String!, $sha: String!) {
-      repository(owner: $owner, name: $name) {
-        object(expression: $sha) {
-          ... on Commit {
-            oid
-            author { user { login } }
-            signature { isValid wasSignedByGitHub signer { login } }
+async function verifyBotSignature(github, repo, sha, login, wait = sleep) {
+  for (let attempt = 0; attempt < PROVENANCE_ATTEMPTS; attempt++) {
+    const { repository } = await github.graphql(
+      `query($owner: String!, $name: String!, $sha: String!) {
+        repository(owner: $owner, name: $name) {
+          object(expression: $sha) {
+            ... on Commit {
+              oid
+              author { user { login } }
+              signature { isValid wasSignedByGitHub signer { login } }
+            }
           }
         }
-      }
-    }`,
-    { owner: repo.owner, name: repo.repo, sha }
-  );
-  const commit = repository?.object;
-  if (
-    commit?.oid !== sha ||
-    commit.author?.user?.login !== login ||
-    commit.signature?.isValid !== true ||
-    commit.signature?.wasSignedByGitHub !== true ||
-    commit.signature?.signer?.login !== 'web-flow'
-  ) {
-    throw new Error(`Commit ${sha} does not have trusted ${login} provenance`);
+      }`,
+      { owner: repo.owner, name: repo.repo, sha }
+    );
+    const commit = repository?.object;
+    if (
+      commit?.oid === sha &&
+      commit.author?.user?.login === login &&
+      commit.signature?.isValid === true &&
+      commit.signature?.wasSignedByGitHub === true &&
+      commit.signature?.signer?.login === 'web-flow'
+    ) {
+      return;
+    }
+    if (attempt < PROVENANCE_ATTEMPTS - 1) {
+      await wait(PROVENANCE_RETRY_DELAY * 2 ** attempt);
+    }
   }
+  throw new Error(`Commit ${sha} does not have trusted ${login} provenance`);
 }
 
 async function livePr(github, context) {

@@ -53,10 +53,13 @@ preparation run it checks workflow identity, repository, originating PR,
 attempt, live head, and verified Dependabot commits. It rejects human or
 unrecognized commits rather than overwriting them. For every Dependabot and
 generated commit, it resolves the exact SHA and requires the expected bot author
-and a valid GitHub signature by `web-flow`. GitHub documents that bot signature
-verification requires a request authenticated as that bot without custom author,
-committer, or signature fields. The commit message and trailer alone do not
-establish provenance.
+and a valid GitHub signature by `web-flow`. If a provenance lookup returns
+incomplete or untrusted fields, it retries up to three times with bounded
+backoff; a commit that still cannot be verified is rejected. GraphQL/API errors
+are surfaced immediately rather than treated as transient provenance results.
+GitHub documents that bot signature verification requires a request
+authenticated as that bot without custom author, committer, or signature fields.
+The commit message and trailer alone do not establish provenance.
 
 The publisher downloads only the matching run's artifact. The ZIP is untrusted:
 only regular files under validated relative paths are accepted; links,
