@@ -14,6 +14,7 @@ const repository = { owner: 'octo', repo: 'sample' };
 const branch = 'main';
 const appSlug = 'maintenance-app';
 const appLogin = `${appSlug}[bot]`;
+const commandUserId = 456;
 const initialTestEnvironment = {
   APP_SLUG: process.env.APP_SLUG,
   PR_NUMBER: process.env.PR_NUMBER,
@@ -164,6 +165,24 @@ function makeGitHub({ pr = makePr(), workflowRun, commits, files = [] } = {}) {
     }
   };
   return { github, calls };
+}
+
+function makeCommand() {
+  const calls = [];
+  return {
+    userId: commandUserId,
+    github: {
+      rest: {
+        issues: {
+          createComment: async params => {
+            calls.push(params);
+            return { data: { id: 1 } };
+          }
+        }
+      }
+    },
+    calls
+  };
 }
 
 function git(cwd, args, input) {
@@ -492,6 +511,7 @@ test('maintenance searches for a missed preparation only after clean reconciliat
     };
     await controller.maintain({
       github: blocked.github,
+      command: makeCommand(),
       context: makeContext('schedule'),
       core: { info() {}, warning() {} }
     });
@@ -522,11 +542,13 @@ test('metadata head mismatch defers without preparation lookup, publication, or 
 
 test('successful metadata-only workflow run enables GitHub Actions auto merge without a bundle', async t => {
   const { github, calls, capture } = makeMaintenanceFixture(t);
+  const command = makeCommand();
   const infos = [];
   const context = makeContext('workflow_run');
   assert.deepEqual(await controller.discover({ github, context }), [17]);
   await controller.maintain({
     github,
+    command,
     context,
     core: { info: message => infos.push(message), warning() {} }
   });
@@ -537,6 +559,7 @@ test('successful metadata-only workflow run enables GitHub Actions auto merge wi
   ]);
   assert.equal(invocation.argv.includes('--admin'), false);
   assert.equal(invocation.token, 'offline-fixture-token');
+  assert.equal(command.calls.length, 0);
   assert.match(infos.join('\n'), /enabled eligible auto-merge/);
   assert.equal(calls.filter(([name]) => name === 'actions.getWorkflowRun').length, 1);
   assert.equal(calls.some(([name, method]) =>
@@ -570,6 +593,7 @@ test('npm watchdog does not publish or merge without successful preparation', as
   t.after(() => { global.fetch = originalFetch; });
   await controller.maintain({
     github,
+    command: makeCommand(),
     context: makeContext('schedule'),
     core: { info() {}, warning() {} }
   });
@@ -766,31 +790,38 @@ test('commit provenance does not retry GraphQL request errors', async () => {
 
 test('unknown mergeability defers reconciliation without writing a comment', async () => {
   const { github, calls } = makeGitHub({ pr: makePr({ mergeable: null }) });
+  const command = makeCommand();
   const warnings = [];
   await controller.reconcile({
     github,
+    command,
     context: makeContext(),
     core: { warning: message => warnings.push(message), info() {} },
     pr: makePr({ mergeable: null })
   });
   assert.equal(calls.some(([name]) => name === 'issues.createComment'), false);
+  assert.equal(command.calls.length, 0);
   assert.equal(calls.some(([name]) => name === 'issues.listComments'), false);
   assert.match(warnings[0], /mergeability is unknown/);
 });
 
 test('reconciliation requests rebase after a fresh head check', async () => {
   const { github, calls } = makeGitHub();
+  const command = makeCommand();
   const infos = [];
   await controller.reconcile({
     github,
+    command,
     context: makeContext(),
     core: { warning() {}, info: message => infos.push(message) },
     pr: makePr()
   });
-  const comment = calls.find(([name]) => name === 'issues.createComment')[1];
+  const comment = command.calls[0];
   assert.match(comment.body, /^@dependabot rebase/);
   assert.match(comment.body, /dependabot-maintenance:rebase:head-sha:base-sha/);
   assert.match(infos[0], /requested @dependabot rebase/);
+  assert.equal(calls.some(([name]) => name === 'issues.createComment'), false);
+  assert.equal(calls.some(([name]) => name === 'pulls.get'), true);
 });
 
 test('confirmed failed rebase requests recreate only after the cooldown', () => {
@@ -806,7 +837,7 @@ test('confirmed failed rebase requests recreate only after the cooldown', () => 
     body: 'Could not rebase this branch due to a conflict.'
   };
   const afterCooldown = Date.parse('2020-01-01T00:20:00Z');
-  const decision = controller.commandDecision(pr, [rebase, failure], afterCooldown);
+  const decision = controller.commandDecision(pr, [rebase, failure], commandUserId, afterCooldown);
   assert.match(decision.body, /^@dependabot recreate/);
   assert.match(decision.body, /dependabot-maintenance:recreate:head-sha:base-sha/);
 });
@@ -815,7 +846,7 @@ test('rebase cooldown and duplicate or excessive command retries suppress commen
   const pr = makePr();
   const shortlyAfterUpdate = Date.parse(pr.updated_at) + 60_000;
   await t.test('recent PR update waits for automatic rebase', () => {
-    const decision = controller.commandDecision(pr, [], shortlyAfterUpdate);
+    const decision = controller.commandDecision(pr, [], commandUserId, shortlyAfterUpdate);
     assert.match(decision.blocked, /time to rebase automatically/);
   });
   await t.test('existing recreate command is not repeated', () => {
@@ -824,7 +855,7 @@ test('rebase cooldown and duplicate or excessive command retries suppress commen
       created_at: '2020-01-01T00:00:00Z',
       body: '<!-- dependabot-maintenance:recreate:head-sha:base-sha -->'
     };
-    const decision = controller.commandDecision(pr, [duplicate], Date.parse('2021-01-01'));
+    const decision = controller.commandDecision(pr, [duplicate], commandUserId, Date.parse('2021-01-01'));
     assert.match(decision.blocked, /already requested/);
   });
   await t.test('command retry limit requires manual intervention', () => {
@@ -833,9 +864,167 @@ test('rebase cooldown and duplicate or excessive command retries suppress commen
       created_at: `2020-01-0${index + 1}T00:00:00Z`,
       body: `<!-- dependabot-maintenance:rebase:older-${index} -->`
     }));
-    const decision = controller.commandDecision(pr, comments, Date.parse('2021-01-01'));
+    const decision = controller.commandDecision(pr, comments, commandUserId, Date.parse('2021-01-01'));
     assert.match(decision.blocked, /retry limit reached/);
   });
+});
+
+test('command token authenticates a user and rejects missing or invalid credentials', async t => {
+  const client = {
+    rest: { users: { getAuthenticated: async () => ({ data: { id: commandUserId, type: 'User' } }) } }
+  };
+  let received;
+  assert.deepEqual(await controller.commandIdentity('test-token', token => {
+    received = token;
+    return client;
+  }), { github: client, userId: commandUserId });
+  assert.equal(received, 'test-token');
+  await assert.rejects(controller.commandIdentity(' ', () => {
+    throw new Error('must not construct client');
+  }), /PAT is required/);
+  await assert.rejects(controller.commandIdentity('invalid', () => ({
+    rest: { users: { getAuthenticated: async () => { throw new Error('sensitive API detail'); } } }
+  })), error => /authentication failed/.test(error.message) && !error.message.includes('sensitive'));
+  await t.test('rejects bot and malformed user identities', async () => {
+    for (const data of [{ id: commandUserId, type: 'Bot' }, { id: null, type: 'User' }]) {
+      await assert.rejects(controller.commandIdentity('test-token', () => ({
+        rest: { users: { getAuthenticated: async () => ({ data }) } }
+      })), /must authenticate a user/);
+    }
+  });
+});
+
+test('rejected App rebase gets one PAT retry for the same revision', async () => {
+  const pr = makePr({ mergeable: true });
+  const appComment = {
+    user: { login: appLogin },
+    created_at: '2020-01-01T00:00:00Z',
+    body: '@dependabot rebase\n\n<!-- dependabot-maintenance:rebase:head-sha:base-sha -->'
+  };
+  const rejection = {
+    user: { login: 'dependabot[bot]' },
+    created_at: '2020-01-01T00:00:03Z',
+    body: 'Sorry, only users with push access can use that command.'
+  };
+  const comments = [appComment, rejection];
+  const { github, calls } = makeGitHub({ pr });
+  const command = makeCommand();
+  github.paginate = async () => comments;
+  const warnings = [];
+  const run = () => controller.reconcile({
+    github, command, context: makeContext(),
+    core: { warning: message => warnings.push(message), info() {} }, pr
+  });
+  await run();
+  assert.match(command.calls[0].body, /^@dependabot rebase/);
+  comments.push({
+    user: { id: commandUserId, login: 'pat-user' },
+    created_at: '2020-01-01T01:00:00Z',
+    body: command.calls[0].body
+  });
+  await run();
+  assert.equal(command.calls.length, 1);
+  assert.match(warnings[0], /Rebase pending/);
+  assert.equal(calls.some(([name]) => name === 'issues.createComment'), false);
+});
+
+test('reconciliation posts recreate using PAT after confirmed conflict and cooldown', async () => {
+  const pr = makePr();
+  const comments = [
+    { user: { id: commandUserId, login: 'pat-user' }, created_at: '2020-01-01T00:00:00Z',
+      body: '@dependabot rebase\n\n<!-- dependabot-maintenance:rebase:head-sha:base-sha -->' },
+    { user: { login: 'dependabot[bot]' }, created_at: '2020-01-01T00:01:00Z',
+      body: 'Could not rebase this branch due to a conflict.' }
+  ];
+  const { github, calls } = makeGitHub({ pr });
+  github.paginate = async () => comments;
+  const command = makeCommand();
+  await controller.reconcile({
+    github, command, context: makeContext(), core: { warning() {}, info() {} }, pr
+  });
+  assert.match(command.calls[0].body, /^@dependabot recreate/);
+  assert.equal(calls.some(([name]) => name === 'issues.createComment'), false);
+  comments.push({ user: { id: commandUserId }, created_at: '2020-01-01T01:00:00Z', body: command.calls[0].body });
+  await controller.reconcile({
+    github, command, context: makeContext(), core: { warning() {}, info() {} }, pr
+  });
+  assert.equal(command.calls.length, 1);
+});
+
+test('reconciliation fails closed for ambiguous replies, denied PAT commands and untrusted markers', async t => {
+  const pr = makePr();
+  const now = Date.parse('2020-01-01T01:00:00Z');
+  const marker = '<!-- dependabot-maintenance:rebase:head-sha:base-sha -->';
+  const legacy = { user: { login: appLogin }, created_at: '2020-01-01T00:00:00Z', body: marker };
+  const rejected = { user: { login: 'dependabot[bot]' }, created_at: '2020-01-01T00:01:00Z',
+    body: 'Sorry, only users with push access can use that command.' };
+  await t.test('legacy request with no response remains pending', () => {
+    assert.match(controller.commandDecision(pr, [legacy], commandUserId, now).blocked, /pending/);
+  });
+  await t.test('intervening comments make response attribution ambiguous', () => {
+    const unrelated = { user: { id: 333 }, created_at: '2020-01-01T00:00:30Z', body: 'hello' };
+    assert.match(controller.commandDecision(pr, [legacy, unrelated, rejected], commandUserId, now).blocked, /pending/);
+  });
+  await t.test('an earlier unanswered command makes response attribution ambiguous', () => {
+    const prior = { user: { id: 333 }, created_at: '2019-12-31T23:59:00Z', body: '@dependabot rebase' };
+    assert.match(controller.commandDecision(pr, [prior, legacy, rejected], commandUserId, now).blocked, /pending/);
+  });
+  await t.test('PAT permission rejection is actionable and does not recreate', () => {
+    const pat = { ...legacy, user: { id: commandUserId, login: 'pat-user' } };
+    const decision = controller.commandDecision(pr, [pat, rejected], commandUserId, now);
+    assert.match(decision.blocked, /rejected.*push access/);
+    assert.equal(decision.body, undefined);
+    const recreate = { ...pat, body: '<!-- dependabot-maintenance:recreate:head-sha:base-sha -->' };
+    assert.match(controller.commandDecision(pr, [recreate, rejected], commandUserId, now).blocked, /rejected.*push access/);
+  });
+  await t.test('other users and App-on-behalf-of-user comments cannot suppress a request', () => {
+    for (const comment of [
+      { ...legacy, user: { id: 999, login: 'another-user' } },
+      { ...legacy, user: { id: commandUserId }, performed_via_github_app: { slug: 'other-app' } }
+    ]) {
+      assert.match(controller.commandDecision(pr, [comment], commandUserId, now).body, /^@dependabot rebase/);
+    }
+  });
+  await t.test('legacy and PAT requests both count towards the retry limit', () => {
+    const comments = Array.from({ length: 6 }, (_, index) => ({
+      user: index % 2 ? { id: commandUserId } : { login: appLogin },
+      body: `<!-- dependabot-maintenance:rebase:old-${index} -->`
+    }));
+    assert.match(controller.commandDecision(pr, comments, commandUserId, now).blocked, /retry limit/);
+  });
+  await t.test('a rejected legacy recreate retries with a PAT rebase', () => {
+    const recreate = {
+      ...legacy,
+      body: '@dependabot recreate\n\n<!-- dependabot-maintenance:recreate:head-sha:base-sha -->'
+    };
+    assert.match(controller.commandDecision(pr, [recreate, rejected], commandUserId, now).body, /^@dependabot rebase/);
+  });
+});
+
+test('changed PR head prevents PAT command posting', async () => {
+  const pr = makePr();
+  const changed = makePr({ head: { ...pr.head, sha: 'new-head' } });
+  const { github } = makeGitHub({ pr: changed });
+  const command = makeCommand();
+  const infos = [];
+  await controller.reconcile({
+    github, command, context: makeContext(), core: { warning() {}, info: message => infos.push(message) }, pr
+  });
+  assert.equal(command.calls.length, 0);
+  assert.match(infos[0], /changed during reconciliation/);
+});
+
+test('conflict recreation waits for cooldown and requires an unmergeable PR', () => {
+  const rebase = { user: { id: commandUserId }, created_at: '2020-01-01T00:00:00Z',
+    body: '<!-- dependabot-maintenance:rebase:head-sha:base-sha -->' };
+  const failure = { user: { login: 'dependabot[bot]' }, created_at: '2020-01-01T00:01:00Z',
+    body: 'Could not rebase this branch due to a conflict.' };
+  assert.match(controller.commandDecision(makePr(), [rebase, failure], commandUserId,
+    Date.parse('2020-01-01T00:14:59Z')).blocked, /pending/);
+  assert.match(controller.commandDecision(makePr({ mergeable: true }), [rebase, failure], commandUserId,
+    Date.parse('2020-01-01T00:20:00Z')).blocked, /pending/);
+  assert.match(controller.commandDecision(makePr(), [rebase, failure], commandUserId,
+    Date.parse('2020-01-01T00:15:00Z')).body, /^@dependabot recreate/);
 });
 
 test('bundle changes replace dist while preserving hidden and binary file contents', t => {
