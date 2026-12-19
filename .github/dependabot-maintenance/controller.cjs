@@ -245,38 +245,89 @@ async function prepareMetadata({ github, context, core }) {
   core.setOutput('ready', 'true');
 }
 
-function commandDecision(pr, comments, now = Date.now()) {
+async function commandIdentity(token, getOctokit) {
+  if (!token || !token.trim())
+    throw new Error('Dependabot command PAT is required');
+  const github = getOctokit(token);
+  let user;
+  try {
+    ({ data: user } = await github.rest.users.getAuthenticated());
+  } catch {
+    throw new Error('Dependabot command PAT authentication failed');
+  }
+  if (user?.type !== 'User' || !Number.isSafeInteger(user.id) || user.id <= 0) {
+    throw new Error('Dependabot command PAT must authenticate a user');
+  }
+  return { github, userId: user.id };
+}
+
+function commandDecision(pr, comments, userId, now = Date.now()) {
   const revision = `${pr.head.sha}:${pr.base.sha}`;
   const marker = command =>
     `<!-- dependabot-maintenance:${command}:${revision} -->`;
-  const own = comments.filter(
-    comment => comment.user.login === `${process.env.APP_SLUG}[bot]`
-  );
-  const commands = own.filter(comment =>
-    /<!-- dependabot-maintenance:(rebase|recreate):/.test(comment.body)
+  const isApp = comment =>
+    comment.user?.login === `${process.env.APP_SLUG}[bot]`;
+  const isPat = comment =>
+    Number.isSafeInteger(userId) &&
+    comment.user?.id === userId &&
+    !comment.performed_via_github_app;
+  const commands = comments.filter(comment =>
+    (isApp(comment) || isPat(comment)) &&
+    /<!-- dependabot-maintenance:(rebase|recreate):/.test(comment.body || '')
   );
   if (commands.length >= 6)
     return {
       blocked: 'Command retry limit reached; manual intervention required'
     };
-  const recreate = own.find(comment =>
+  const response = command => {
+    const index = comments.indexOf(command);
+    for (let i = index - 1; i >= 0; i--) {
+      if (comments[i].user?.login === BOT) break;
+      if (/^\s*@dependabot\s+(?:rebase|recreate)\b/im.test(comments[i].body || ''))
+        return '';
+    }
+    const reply = comments[index + 1];
+    return reply?.user?.login === BOT &&
+      Date.parse(reply.created_at) >= Date.parse(command.created_at)
+      ? reply.body || ''
+      : '';
+  };
+  const denied = command =>
+    /only users with push access can use that command/i.test(response(command));
+  const current = commands.filter(comment =>
+    comment.body.includes(marker('rebase')) ||
     comment.body.includes(marker('recreate'))
   );
-  if (recreate)
-    return {
-      blocked:
-        'Recreation already requested for this revision; waiting for Dependabot'
-    };
-  const rebase = own.find(comment => comment.body.includes(marker('rebase')));
+  const recreate =
+    current.find(comment => isPat(comment) && comment.body.includes(marker('recreate'))) ||
+    current.find(comment => isApp(comment) && comment.body.includes(marker('recreate')));
+  if (recreate) {
+    if (isPat(recreate) && denied(recreate)) {
+      return {
+        blocked: 'Dependabot rejected the command PAT user; check push access and credentials'
+      };
+    }
+    if (!isApp(recreate) || !denied(recreate)) {
+      return {
+        blocked: 'Recreation already requested for this revision; waiting for Dependabot'
+      };
+    }
+  }
+  const rebase =
+    current.find(comment => isPat(comment) && comment.body.includes(marker('rebase'))) ||
+    (!recreate || !denied(recreate)
+      ? current.find(comment => isApp(comment) && comment.body.includes(marker('rebase')))
+      : undefined);
   if (rebase) {
-    const failure = comments.some(
-      comment =>
-        comment.user.login === BOT &&
-        Date.parse(comment.created_at) > Date.parse(rebase.created_at) &&
-        /(?:could not|couldn't|cannot|can't|unable|failed|ran into)[\s\S]*(?:rebase|conflict)|(?:rebase|conflict)[\s\S]*(?:failed|unable)/i.test(
-          comment.body
-        )
-    );
+    if (isPat(rebase) && denied(rebase)) {
+      return {
+        blocked: 'Dependabot rejected the command PAT user; check push access and credentials'
+      };
+    }
+    const failure =
+      /(?:could not|couldn't|cannot|can't|unable|failed|ran into)[\s\S]*(?:rebase|conflict)|(?:rebase|conflict)[\s\S]*(?:failed|unable)/i.test(
+        response(rebase)
+      );
     if (
       pr.mergeable === false &&
       failure &&
@@ -284,17 +335,19 @@ function commandDecision(pr, comments, now = Date.now()) {
     ) {
       return { body: `@dependabot recreate\n\n${marker('recreate')}` };
     }
-    return {
-      blocked:
-        'Rebase pending or no confirmed failure; not requesting recreation'
-    };
+    if (!isApp(rebase) || !denied(rebase)) {
+      return {
+        blocked:
+          'Rebase pending or no confirmed failure; not requesting recreation'
+      };
+    }
   }
   if (now - Date.parse(pr.updated_at) < COOLDOWN)
     return { blocked: 'Allowing Dependabot time to rebase automatically' };
   return { body: `@dependabot rebase\n\n${marker('rebase')}` };
 }
 
-async function reconcile({ github, context, core, pr }) {
+async function reconcile({ github, command, context, core, pr }) {
   const { data: comparison } =
     await github.rest.repos.compareCommitsWithBasehead({
       ...context.repo,
@@ -312,7 +365,7 @@ async function reconcile({ github, context, core, pr }) {
     issue_number: pr.number,
     per_page: 100
   });
-  const decision = commandDecision(pr, comments);
+  const decision = commandDecision(pr, comments, command.userId);
   if (!decision.body) {
     core.warning(`PR #${pr.number}: ${decision.blocked}`);
     return;
@@ -326,7 +379,7 @@ async function reconcile({ github, context, core, pr }) {
     core.info('PR changed during reconciliation; deferring command');
     return;
   }
-  await github.rest.issues.createComment({
+  await command.github.rest.issues.createComment({
     ...context.repo,
     issue_number: pr.number,
     body: decision.body
@@ -533,7 +586,7 @@ async function publish({ github, context, core, pr, run }) {
   }
 }
 
-async function maintain({ github, context, core }) {
+async function maintain({ github, command, context, core }) {
   let pr = await livePr(github, context);
   if (pr.head.sha !== process.env.EXPECTED_HEAD_SHA) {
     core.info(
@@ -570,7 +623,7 @@ async function maintain({ github, context, core }) {
     npm &&
     ['push', 'schedule', 'workflow_dispatch'].includes(context.eventName)
   ) {
-    if (!(await reconcile({ github, context, core, pr }))) return;
+    if (!(await reconcile({ github, command, context, core, pr }))) return;
     // Recover a missed workflow_run delivery without rebuilding in a privileged job.
     const runs = await github.paginate(github.rest.actions.listWorkflowRuns, {
       ...context.repo,
@@ -663,6 +716,7 @@ module.exports = {
   discover,
   verifyCommits,
   prepareMetadata,
+  commandIdentity,
   commandDecision,
   reconcile,
   bundleChanges,

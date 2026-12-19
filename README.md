@@ -11,7 +11,8 @@ The shared implementation consists of:
 
 - `.github/workflows/reusable-dependabot-dist.yml`: read-only bundle preparation.
 - `.github/workflows/reusable-dependabot-maintenance.yml`: trusted publication
-  and maintenance using a repository-scoped GitHub App token.
+  and maintenance using a repository-scoped GitHub App token and a separate
+  user PAT for Dependabot commands.
 - `.github/dependabot-maintenance/`: controller, PowerShell artifact validator,
   tests, and setup documentation.
 
