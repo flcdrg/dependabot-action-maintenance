@@ -1,13 +1,13 @@
 # Dependabot bundle maintenance
 
 This pilot keeps committed JavaScript up to date on npm/pnpm Dependabot PRs.
-It uses the same GitHub App for bundle commits, Dependabot commands, and
-auto-merge. No personal access token is required.
+It uses a GitHub App for bundle commits and auto-merge, and a user personal
+access token (PAT) only for Dependabot rebase and recreate comments.
 
 ## Enable the pilot
 
 1. Create a GitHub App and install it **only on opted-in repositories**. Grant
-   repository **Contents: write**, **Pull requests: write**, **Issues: write**,
+   repository **Contents: write**, **Pull requests: write**, **Issues: read**,
    and **Actions: read**. No branch protection bypass, administration permission,
    webhook server, or externally hosted service is needed.
 2. Set the repository Actions variable `DEPENDABOT_MAINTENANCE_APP_CLIENT_ID` and
@@ -15,6 +15,7 @@ auto-merge. No personal access token is required.
    ID and PEM private key. Do **not** expose the key as a Dependabot secret.
    Organization-owned repositories can share selected organization secrets;
    personal-account repositories need their own Actions secret configuration.
+   Also configure the [Dependabot command PAT](#dependabot-command-pat).
 3. Enable repository auto-merge. Keep required checks and the up-to-date branch
    requirement. Retain the consuming repository's required checks, such as
    `build`, `check-dist`, `test`, and CodeQL. The App must not bypass them.
@@ -27,10 +28,41 @@ auto-merge. No personal access token is required.
    merge policy enables auto-merge. Verify a github-actions PR receives no
    bundle commit.
 
-Until the App is installed and secrets are configured, privileged maintenance
-fails explicitly; installing these files alone does not activate a service.
+Until the App is installed and both secrets are configured, privileged
+maintenance fails explicitly; installing these files alone does not activate
+a service.
 Azure-backed CI remains a separate merge prerequisite, not a requirement for
 building the bundle artifact.
+
+## Dependabot command PAT
+
+Create a fine-grained personal access token for a user with **push access** to
+each consuming repository. The user's access is separate from the token's
+permissions: Dependabot checks the identity posting the command.
+
+In the token settings:
+
+- Set **Resource owner** to the repository's owner and select only the
+  repositories using this workflow. A fine-grained PAT targets one owner, so
+  repositories under different owners need separate tokens.
+- Under **Repository permissions**, grant **Pull requests: Read and write**.
+  Leave other permissions at their defaults; Contents, Issues, Actions,
+  administration, and organization write permissions are not needed for this
+  token. GitHub may include read-only Metadata access.
+- Set an expiration and renew the token before it expires. An organization may
+  require approval before a token can access its repositories.
+
+Store the token as the Actions secret `DEPENDABOT_MAINTENANCE_COMMAND_TOKEN` in
+each consuming repository, or use an appropriately scoped organization secret.
+Forward it as `dependabot-command-token` to the reusable maintenance workflow,
+as shown in the [caller example](#reuse-in-another-action-repository). The
+secret is required even when no PRs need maintenance.
+
+The PAT authenticates the user and posts `@dependabot rebase` and
+`@dependabot recreate` PR comments. It is not used for bundle commits, artifact
+processing, or auto-merge. The separate GitHub App needs the permissions listed
+above. Verify PAT command acceptance in a live rollout; see
+[rebase, recreation, and recovery](#rebase-recreation-and-recovery).
 
 ## Lifecycle and trust boundary
 
@@ -119,11 +151,17 @@ PRs receive `@dependabot rebase`. Only a subsequent explicit Dependabot failure
 response, continuing conflict, and expired grace period permit
 `@dependabot recreate`. A conflict flag alone does not prove rebasing failed.
 
-Commands are deduplicated by head/base revisions, and at most six automation
-commands are posted per PR. Unknown mergeability, pending commands, missing
-preparation runs, and retry limits produce workflow warnings. These states do
-not authorize merging or recreation. A successful current-head preparation run
-can be recovered by the watchdog if its workflow_run delivery was missed.
+Commands are deduplicated by head/base revisions and the authenticated PAT
+user ID. Previous App-authored commands also count towards the six-command
+per-PR limit. A legacy App request followed immediately by Dependabot's push
+access rejection can be retried once with the PAT for the same revision.
+Replies separated from the command by another comment or preceded by an
+unanswered command are treated as ambiguous and remain pending. A rejected PAT
+command produces an actionable warning, not a recreation request. Unknown mergeability,
+pending commands, missing preparation runs, and retry limits also produce
+workflow warnings. These states do not authorize merging or recreation.
+A successful current-head preparation run can be recovered by the watchdog
+if its workflow_run delivery was missed.
 
 Run **Dependabot maintenance** through workflow_dispatch to reconcile manually.
 If Dependabot does not respond or its response format is unrecognized, inspect
@@ -133,9 +171,13 @@ Recreate overwrites edits; automation refuses PRs with unrecognized commits.
 At the retry limit, resolve the PR manually or close it and request a fresh
 Dependabot update. Rerunning the watchdog does not reset the safety limit.
 
-App-comment acceptance, skip-marker rebasing, recreation behavior, and automatic
-CI triggering must be verified live during rollout. They cannot be demonstrated
-by offline unit tests.
+Rotate the PAT before expiry and keep its owner's push access current. Rotation
+to a token for the same user preserves deduplication. When changing owners,
+inspect existing PR comments and resolve pending commands manually: the new
+user cannot identify old PAT-user commands, so their retry history is not
+counted. Dependabot acceptance of PAT commands, skip-marker rebasing,
+recreation behavior, and automatic CI triggering must be verified live during
+rollout. They cannot be demonstrated by offline unit tests.
 
 ## Auto-merge authentication and policy
 
@@ -167,7 +209,8 @@ use an installation token from the same App in the **trusted metadata-only job**
 Keep the repository's existing eligibility condition on the merge step. Do not
 add App secrets to a job that checks out/runs PR code, and do not enable npm
 auto-merge before verified bundle publication. Remove `AUTO_MERGE_TOKEN` wiring
-after migration; delete/revoke the PAT only once no other workflow uses it.
+after migration; delete/revoke that PAT only once no other workflow uses it,
+including as the separate Dependabot command token.
 
 This pilot retains patch/minor eligibility, its existing named-action major
 allowlist, and merge-commit method. The shared controller accepts
@@ -203,12 +246,15 @@ with:
   client-id: ${{ vars.DEPENDABOT_MAINTENANCE_APP_CLIENT_ID }}
 secrets:
   app-private-key: ${{ secrets.DEPENDABOT_MAINTENANCE_APP_PRIVATE_KEY }}
+  dependabot-command-token: ${{ secrets.DEPENDABOT_MAINTENANCE_COMMAND_TOKEN }}
 ```
 
 Pin the reusable workflows and controller to the **same** reviewed revision.
 The checkout defaults are convenient for this local pilot only; without the
 implementation inputs a remote consumer would look for scripts in its own repo.
-Forward only the named private-key secret, never `secrets: inherit`.
+Forward only these named secrets, never `secrets: inherit`. The command PAT is
+required, so configure and forward it before switching consumers to this
+version of the reusable workflow.
 
 Build inputs are `node-version`, `working-directory`, `dist-directory`
 (repository-relative), `build-script`, and `package-script`. Both callers must
@@ -227,24 +273,25 @@ merge queues, and other package ecosystems are outside this pilot's scope.
 node --test .github/dependabot-maintenance/controller.test.cjs
 pwsh -NoProfile -NonInteractive -Command \
   'Invoke-Pester -Path .github/dependabot-maintenance/validate-artifact.Tests.ps1 -CI'
-actionlint .github/workflows/dependabot-dist.yml \
-  .github/workflows/reusable-dependabot-dist.yml \
-  .github/workflows/dependabot-automerge.yml \
+actionlint .github/workflows/reusable-dependabot-dist.yml \
   .github/workflows/reusable-dependabot-maintenance.yml
 ```
 
 The PowerShell regression suite uses Pester 6; it is a development/test
 dependency, not a requirement for the publisher.
 
-Before deploying broadly, use a disposable repository to test base advancement,
-failed rebasing followed by recreation, human-commit refusal, and CI/auto-merge
-under its actual protection settings. No App installation, credentials, remote
-commits, test PRs, or shared-repository publication are provisioned by this pilot.
+Before deploying broadly, use a disposable repository to test PAT command
+acceptance, base advancement, failed rebasing followed by recreation,
+human-commit refusal, and CI/auto-merge under its actual protection settings.
+No App installation, credentials, remote commits, test PRs, or shared-repository
+publication are provisioned by this pilot.
 
 References:
 
 - [Dependabot skip marker and rebasing](https://docs.github.com/en/code-security/how-tos/secure-your-supply-chain/manage-your-dependency-security/manage-dependabot-prs)
 - [Dependabot comment commands](https://docs.github.com/en/code-security/reference/supply-chain-security/dependabot-pull-request-comment-commands)
+- [Fine-grained PAT setup](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens)
+- [Create an issue or PR comment API](https://docs.github.com/en/rest/issues/comments#create-an-issue-comment)
 - [Workflow token event behavior](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow)
 - [Privileged workflow trust boundaries](https://docs.github.com/en/actions/reference/security/secure-use)
 - [Bot commit signature verification](https://docs.github.com/en/authentication/managing-commit-signature-verification/about-commit-signature-verification#signature-verification-for-bots)

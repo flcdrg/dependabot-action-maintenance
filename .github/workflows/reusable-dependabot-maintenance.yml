@@ -33,6 +33,8 @@ on:
     secrets:
       app-private-key:
         required: true
+      dependabot-command-token:
+        required: true
 
 permissions:
   contents: read
@@ -53,6 +55,16 @@ jobs:
           path: maintenance
           persist-credentials: false
           sparse-checkout: .github/dependabot-maintenance
+      - name: Validate Dependabot command token
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          COMMAND_TOKEN: ${{ secrets.dependabot-command-token }}
+        with:
+          script: |
+            const token = process.env.COMMAND_TOKEN;
+            delete process.env.COMMAND_TOKEN;
+            const controller = require('./maintenance/.github/dependabot-maintenance/controller.cjs');
+            await controller.commandIdentity(token, getOctokit);
       - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         id: discover
         env:
@@ -92,7 +104,7 @@ jobs:
           private-key: ${{ secrets.app-private-key }}
           permission-contents: write
           permission-pull-requests: write
-          permission-issues: write
+          permission-issues: read
           permission-actions: read
       - name: Verify PR and prepare metadata context
         id: verify
@@ -151,8 +163,12 @@ jobs:
           ALLOWED_UPDATE_TYPES: ${{ inputs.allowed-update-types }}
           ALLOWED_MAJOR_DEPENDENCIES: ${{ inputs.allowed-major-dependencies }}
           MERGE_METHOD: ${{ inputs.merge-method }}
+          COMMAND_TOKEN: ${{ secrets.dependabot-command-token }}
         with:
           github-token: ${{ steps.app-token.outputs.token }}
           script: |
+            const token = process.env.COMMAND_TOKEN;
+            delete process.env.COMMAND_TOKEN;
             const controller = require('./maintenance/.github/dependabot-maintenance/controller.cjs');
-            await controller.maintain({github, context, core});
+            const command = await controller.commandIdentity(token, getOctokit);
+            await controller.maintain({github, command, context, core});
