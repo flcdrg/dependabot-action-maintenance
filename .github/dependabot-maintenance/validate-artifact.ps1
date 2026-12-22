@@ -75,6 +75,9 @@ function Expand-ValidatedArtifact {
         [long] $size = 0
         foreach ($entry in $bundle.Entries) {
             $name = $entry.FullName
+            if ($entry.IsEncrypted) {
+                throw "Encrypted artifact entry: $name"
+            }
             $parts = $name.TrimEnd([char] '/').Split('/')
             $mode = ([uint32] ($entry.ExternalAttributes -band 0xffff0000L)) -shr 16
             $type = $mode -band 0xf000
@@ -109,7 +112,7 @@ function Expand-ValidatedArtifact {
                 }
             }
         }
-        # Read every payload before creating output, including encrypted/invalid entries.
+        # Read every payload before creating output.
         $payloads = [System.Collections.Generic.List[byte[]]]::new()
         foreach ($entry in $entries) {
             $payloads.Add([DependabotArchivePayload]::Read($entry))

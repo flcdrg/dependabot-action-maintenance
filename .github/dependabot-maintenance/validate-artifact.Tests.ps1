@@ -187,15 +187,21 @@ Describe 'Validated PowerShell artifact extraction' {
         [System.IO.Directory]::Exists($Destination) | Should-BeFalse
     }
 
-    It 'rejects encrypted entries before creating output' {
-        $archive = New-TestArchive @(@{ Name = 'payload.js'; Bytes = [byte[]] (1) })
+    It 'rejects encrypted files and directories before creating output' -ForEach @(
+        @{ EntryName = 'payload.js' }
+        @{ EntryName = 'folder/' }
+    ) {
+        $archive = New-TestArchive @(
+            @{ Name = $EntryName; Bytes = [byte[]] (1) }
+            @{ Name = 'safe.js'; Bytes = [byte[]] (2) }
+        )
         $bytes = [System.IO.File]::ReadAllBytes($archive)
         $offset = Get-CentralDirectoryOffset $bytes
         $bytes[$offset + 8] = $bytes[$offset + 8] -bor 1
         $bytes[6] = $bytes[6] -bor 1
         [System.IO.File]::WriteAllBytes($archive, $bytes)
         { Expand-ValidatedArtifact -ArchivePath $archive -Destination $Destination } |
-            Should-Throw
+            Should-Throw -ExceptionMessage '*Encrypted artifact entry*'
         [System.IO.Directory]::Exists($Destination) | Should-BeFalse
     }
 
