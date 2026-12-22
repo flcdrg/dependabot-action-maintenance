@@ -269,14 +269,16 @@ pilot setting; select the version compatible with each consuming repository.
 Yarn, multiple independent bundle roots in one PR, private package credentials,
 merge queues, and other package ecosystems are outside this pilot's scope.
 
-## Offline verification
+## Verification
+
+The `Tests` workflow runs the Node and Pester suites on pull requests, pushes
+to `main`, and manual dispatch.
 
 ```bash
 node --test .github/dependabot-maintenance/controller.test.cjs
 pwsh -NoProfile -NonInteractive -Command \
   'Invoke-Pester -Path .github/dependabot-maintenance/validate-artifact.Tests.ps1 -CI'
-actionlint .github/workflows/reusable-dependabot-dist.yml \
-  .github/workflows/reusable-dependabot-maintenance.yml
+actionlint .github/workflows/*.yml
 ```
 
 The PowerShell regression suite uses Pester 6; it is a development/test

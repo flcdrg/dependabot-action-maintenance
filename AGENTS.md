@@ -27,6 +27,8 @@ rollout requirements. Consumers must pin both reusable workflows and
 The controller uses Node's built-in test runner; its tests mock GitHub APIs and
 some use temporary Git repositories. The artifact tests require PowerShell 7.4+
 and Pester 6; `-CI` writes `testResults.xml` in the working directory.
+The `Tests` workflow runs both suites on pull requests, pushes to `main`, and
+manual dispatch.
 
 ```bash
 # Controller suite; use the name pattern to select one test.
@@ -38,7 +40,7 @@ pwsh -NoProfile -NonInteractive -Command 'Invoke-Pester -Path .github/dependabot
 pwsh -NoProfile -NonInteractive -Command "Invoke-Pester -Path .github/dependabot-maintenance/validate-artifact.Tests.ps1 -FullNameFilter '*extracts sorted nested and hidden files with exact binary bytes' -CI"
 
 # Workflow lint.
-actionlint .github/workflows/reusable-dependabot-dist.yml .github/workflows/reusable-dependabot-maintenance.yml
+actionlint .github/workflows/*.yml
 ```
 
 Offline tests do not establish live Dependabot command acceptance or GitHub

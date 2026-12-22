@@ -1,0 +1,33 @@
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Run controller tests
+        run: node --test .github/dependabot-maintenance/controller.test.cjs
+      - name: Install Pester
+        shell: pwsh
+        run: Install-Module Pester -RequiredVersion 6.1.0 -Scope CurrentUser -Force -ErrorAction Stop
+      - name: Run artifact validator tests
+        shell: pwsh
+        run: |
+          Import-Module Pester -RequiredVersion 6.1.0 -ErrorAction Stop
+          Invoke-Pester -Path .github/dependabot-maintenance/validate-artifact.Tests.ps1 -CI
