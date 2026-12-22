@@ -151,6 +151,8 @@ PRs receive `@dependabot rebase`. Only a subsequent explicit Dependabot failure
 response, continuing conflict, and expired grace period permit
 `@dependabot recreate`. A conflict flag alone does not prove rebasing failed.
 
+The controller resolves the current base branch tip rather than relying on
+the PR's potentially stale base SHA, and checks it again before posting.
 Commands are deduplicated by head/base revisions and the authenticated PAT
 user ID. Previous App-authored commands also count towards the six-command
 per-PR limit. A legacy App request followed immediately by Dependabot's push

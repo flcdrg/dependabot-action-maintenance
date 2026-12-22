@@ -141,6 +141,10 @@ function makeGitHub({ pr = makePr(), workflowRun, commits, files = [] } = {}) {
         }
       },
       repos: {
+        getBranch: async params => {
+          calls.push(['repos.getBranch', params]);
+          return { data: { commit: { sha: pr.base.sha } } };
+        },
         compareCommitsWithBasehead: async params => {
           calls.push(['repos.compareCommitsWithBasehead', params]);
           return { data: { behind_by: 1 } };
@@ -822,6 +826,81 @@ test('reconciliation requests rebase after a fresh head check', async () => {
   assert.match(infos[0], /requested @dependabot rebase/);
   assert.equal(calls.some(([name]) => name === 'issues.createComment'), false);
   assert.equal(calls.some(([name]) => name === 'pulls.get'), true);
+});
+
+test('reconciliation uses the current base tip for comparison and command deduplication', async () => {
+  const pr = makePr({ mergeable: true });
+  const { github, calls } = makeGitHub({ pr });
+  github.rest.repos.getBranch = async params => {
+    calls.push(['repos.getBranch', params]);
+    return { data: { commit: { sha: 'current-base' } } };
+  };
+  github.rest.repos.compareCommitsWithBasehead = async params => {
+    calls.push(['repos.compareCommitsWithBasehead', params]);
+    return { data: { behind_by: params.basehead === 'current-base...head-sha' ? 2 : 0 } };
+  };
+  const comments = [{
+    user: { id: commandUserId },
+    body: '@dependabot rebase\n\n<!-- dependabot-maintenance:rebase:head-sha:base-sha -->'
+  }];
+  github.paginate = async () => comments;
+  const command = makeCommand();
+  const warnings = [];
+  const run = () => controller.reconcile({
+    github, command, context: makeContext(),
+    core: { warning: message => warnings.push(message), info() {} }, pr
+  });
+
+  await run();
+  assert.equal(calls.find(([name]) => name === 'repos.getBranch')[1].branch, 'main');
+  assert.equal(calls.find(([name]) => name === 'repos.compareCommitsWithBasehead')[1].basehead, 'current-base...head-sha');
+  assert.match(command.calls[0].body, /^@dependabot rebase\n\n<!-- dependabot-maintenance:rebase:head-sha:current-base -->$/);
+  comments.push({ user: { id: commandUserId }, body: command.calls[0].body });
+  await run();
+  assert.equal(command.calls.length, 1);
+  assert.match(warnings[0], /Rebase pending/);
+});
+
+test('changed base branch tip prevents PAT command posting', async () => {
+  const pr = makePr();
+  const { github } = makeGitHub({ pr });
+  let branchReads = 0;
+  github.rest.repos.getBranch = async () => ({
+    data: { commit: { sha: ++branchReads === 1 ? 'current-base' : 'new-base' } }
+  });
+  const command = makeCommand();
+  const infos = [];
+  await controller.reconcile({
+    github, command, context: makeContext(),
+    core: { warning() {}, info: message => infos.push(message) }, pr
+  });
+  assert.equal(command.calls.length, 0);
+  assert.match(infos[0], /changed during reconciliation/);
+});
+
+test('changed PR base branch prevents PAT command posting', async () => {
+  const pr = makePr();
+  const changed = makePr({ base: { ...pr.base, ref: 'other-branch' } });
+  const { github } = makeGitHub({ pr: changed });
+  const command = makeCommand();
+  const infos = [];
+  await controller.reconcile({
+    github, command, context: makeContext(),
+    core: { warning() {}, info: message => infos.push(message) }, pr
+  });
+  assert.equal(command.calls.length, 0);
+  assert.match(infos[0], /changed during reconciliation/);
+});
+
+test('reconciliation fails if the current base tip cannot be resolved', async () => {
+  const { github } = makeGitHub();
+  github.rest.repos.getBranch = async () => ({ data: { commit: {} } });
+  const command = makeCommand();
+  await assert.rejects(controller.reconcile({
+    github, command, context: makeContext(),
+    core: { warning() {}, info() {} }, pr: makePr()
+  }), /Unable to resolve the current base branch commit/);
+  assert.equal(command.calls.length, 0);
 });
 
 test('confirmed failed rebase requests recreate only after the cooldown', () => {

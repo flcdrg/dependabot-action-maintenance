@@ -348,10 +348,21 @@ function commandDecision(pr, comments, userId, now = Date.now()) {
 }
 
 async function reconcile({ github, command, context, core, pr }) {
+  const getBaseSha = async () => {
+    const { data } = await github.rest.repos.getBranch({
+      ...context.repo,
+      branch: pr.base.ref
+    });
+    const sha = data?.commit?.sha;
+    if (typeof sha !== 'string' || !sha)
+      throw new Error('Unable to resolve the current base branch commit');
+    return sha;
+  };
+  const baseSha = await getBaseSha();
   const { data: comparison } =
     await github.rest.repos.compareCommitsWithBasehead({
       ...context.repo,
-      basehead: `${pr.base.sha}...${pr.head.sha}`
+      basehead: `${baseSha}...${pr.head.sha}`
     });
   if (!comparison.behind_by && pr.mergeable === true) return true;
   if (pr.mergeable == null) {
@@ -365,7 +376,11 @@ async function reconcile({ github, command, context, core, pr }) {
     issue_number: pr.number,
     per_page: 100
   });
-  const decision = commandDecision(pr, comments, command.userId);
+  const decision = commandDecision(
+    { ...pr, base: { ...pr.base, sha: baseSha } },
+    comments,
+    command.userId
+  );
   if (!decision.body) {
     core.warning(`PR #${pr.number}: ${decision.blocked}`);
     return;
@@ -374,7 +389,9 @@ async function reconcile({ github, command, context, core, pr }) {
   if (
     current.state !== 'open' ||
     current.head.sha !== pr.head.sha ||
-    current.base.sha !== pr.base.sha
+    current.base.ref !== pr.base.ref ||
+    current.base.repo?.full_name !== pr.base.repo.full_name ||
+    (await getBaseSha()) !== baseSha
   ) {
     core.info('PR changed during reconciliation; deferring command');
     return;
